@@ -21,7 +21,9 @@
   const BLIND = { layer: 'RADAR_COVERAGE_RRAI.INV', style: 'INV_T50G185' };
 
   const W = 1500, H = 1200;                      // size of a radar image, about 1 km per pixel
-  const STEP = 6 * MINUTE, BACK = 20, ON = 10;   // an image every 6 minutes: 2 hours back, 1 ahead
+  // An image every 6 minutes: 2 hours back and 2 ahead. Environment Canada projects the first 72
+  // minutes (ON). This carries its last image on from there (to FAR).
+  const STEP = 6 * MINUTE, BACK = 20, ON = 12, FAR = 20;
   const OLD = 30 * MINUTE;                       // past this, an image says nothing about now
   const MESH = 10, COLS = W / MESH + 1, ROWS = H / MESH + 1;      // rain or snow is worked out every 10 km, then blended
 
@@ -116,6 +118,103 @@
     return grid;
   }
 
+  // ---------- Carrying the projection further ----------
+
+  /*
+   * Environment Canada's projection stops 72 minutes ahead. To look further, this works out how
+   * the picture is drifting between two of its projected images and slides the last one on the
+   * same way. It works in 8 km squares, which is plenty for something this uncertain.
+   */
+  const SQ = 8, GW = Math.ceil(W / SQ), GH = Math.ceil(H / SQ);
+  const BLOCK = 30, STRIDE = 15, REACH = 9;        // 240 km blocks every 120 km, followed up to 72 km
+  // How wet each 8 km square is, from 0 to 3.
+  function squares(grid) {
+    const out = new Float32Array(GW * GH);
+    for (let y = 0; y < H; y++) {
+      const row = Math.floor(y / SQ) * GW, base = y * W;
+      for (let x = 0; x < W; x++) { const c = grid[base + x]; if (c) out[row + Math.floor(x / SQ)] += c & 3; }
+    }
+    for (let i = 0; i < out.length; i++) out[i] /= SQ * SQ;
+    return out;
+  }
+  // The drift between two images `frames` apart: for each block, the shift that best lines the
+  // first up with the second. Gives pixels per frame at each block's centre. A block with too
+  // little in it, or with no shape to follow (even rain right across it), takes after its neighbours.
+  function drift(a, b, frames) {
+    const A = squares(a), B = squares(b), cols = Math.floor((GW - BLOCK) / STRIDE) + 1, rows = Math.floor((GH - BLOCK) / STRIDE) + 1, n = cols * rows;
+    const vx = new Float32Array(n), vy = new Float32Array(n), sure = new Float32Array(n), side = 2 * REACH + 1, sad = new Float32Array(side * side);
+    for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) {
+      const x0 = i * STRIDE, y0 = j * STRIDE;
+      let mass = 0;
+      for (let y = 0; y < BLOCK; y++) for (let x = 0; x < BLOCK; x++) mass += A[(y0 + y) * GW + x0 + x];
+      if (mass < 12) continue;
+      // How badly the block fits when slid by dx, dy squares. Worked out once for each shift it's asked about.
+      sad.fill(-1);
+      let best = Infinity, worst = 0, at = 0;
+      const misfit = (dx, dy) => {
+        const k = (dy + REACH) * side + dx + REACH;
+        if (sad[k] >= 0) return sad[k];
+        let sum = 0;
+        for (let y = 0; y < BLOCK; y++) {
+          const yy = y0 + y + dy, from = (y0 + y) * GW + x0;
+          if (yy < 0 || yy >= GH) { for (let x = 0; x < BLOCK; x++) sum += A[from + x]; continue; }
+          for (let x = 0; x < BLOCK; x++) { const xx = x0 + x + dx; sum += Math.abs(A[from + x] - (xx < 0 || xx >= GW ? 0 : B[yy * GW + xx])); }
+        }
+        sad[k] = sum;
+        if (sum > worst) worst = sum;
+        if (sum + 1e-4 * (dx * dx + dy * dy) < best) { best = sum + 1e-4 * (dx * dx + dy * dy); at = k; }
+        return sum;
+      };
+      // Every second shift first, then the ones around the best of those.
+      for (let dy = -REACH + 1; dy < REACH; dy += 2) for (let dx = -REACH + 1; dx < REACH; dx += 2) misfit(dx, dy);
+      for (let pass = 0; pass < 2; pass++) {
+        const cx = at % side - REACH, cy = Math.floor(at / side) - REACH;
+        for (let dy = Math.max(-REACH, cy - 1); dy <= Math.min(REACH, cy + 1); dy++) for (let dx = Math.max(-REACH, cx - 1); dx <= Math.min(REACH, cx + 1); dx++) misfit(dx, dy);
+      }
+      const fit = sad[at];
+      if (fit > 0.6 * mass || worst - fit < 0.25 * mass) continue;
+      // Between whole squares, by the dip either side of the best fit.
+      const dx = at % side - REACH, dy = Math.floor(at / side) - REACH, dip = (lo, hi) => { const d = lo - 2 * fit + hi; return d > 0 ? Math.max(-0.5, Math.min(0.5, 0.5 * (lo - hi) / d)) : 0; };
+      const k = j * cols + i;
+      vx[k] = (dx + (Math.abs(dx) < REACH ? dip(misfit(dx - 1, dy), misfit(dx + 1, dy)) : 0)) * SQ / frames;
+      vy[k] = (dy + (Math.abs(dy) < REACH ? dip(misfit(dx, dy - 1), misfit(dx, dy + 1)) : 0)) * SQ / frames;
+      sure[k] = 1;
+    }
+    const known = []; for (let k = 0; k < n; k++) if (sure[k]) known.push(k);
+    if (!known.length) return { cols, rows, vx, vy, any: false };
+    // The rest take after the blocks that could be followed, the nearer the more. Then a little smoothing.
+    for (let k = 0; k < n; k++) {
+      if (sure[k]) continue;
+      let sx = 0, sy = 0, w = 0;
+      for (const q of known) { const d = (q % cols - k % cols) ** 2 + (Math.floor(q / cols) - Math.floor(k / cols)) ** 2, u = 1 / (d * d); sx += u * vx[q]; sy += u * vy[q]; w += u; }
+      vx[k] = sx / w; vy[k] = sy / w;
+    }
+    const smooth = v => { const out = new Float32Array(n); for (let j = 0; j < rows; j++) for (let i = 0; i < cols; i++) { let s = 0, w = 0; for (let b = -1; b <= 1; b++) for (let a2 = -1; a2 <= 1; a2++) { const x = i + a2, y = j + b; if (x >= 0 && y >= 0 && x < cols && y < rows) { const u = a2 || b ? 1 : 4; s += u * v[y * cols + x]; w += u; } } out[j * cols + i] = s / w; } return out; };
+    return { cols, rows, vx: smooth(vx), vy: smooth(vy), any: true };
+  }
+  // Slides an image along the drift for n frames: each pixel takes whatever was upstream of it.
+  function carry(grid, d, n) {
+    if (!d.any) return grid.slice();
+    const out = new Uint8Array(W * H), rowX = new Float32Array(W), rowY = new Float32Array(W), last = d.cols - 1;
+    // Where each pixel column sits among the block centres.
+    const fx = new Float32Array(W), ix = new Int32Array(W);
+    for (let x = 0; x < W; x++) { const u = Math.min(last, Math.max(0, ((x + 0.5) / SQ - BLOCK / 2) / STRIDE)); ix[x] = Math.min(last - 1, Math.floor(u)); fx[x] = u - ix[x]; }
+    for (let y = 0; y < H; y++) {
+      const v = Math.min(d.rows - 1, Math.max(0, ((y + 0.5) / SQ - BLOCK / 2) / STRIDE)), j = Math.min(d.rows - 2, Math.floor(v)), fy = v - j, up = j * d.cols, down = up + d.cols;
+      for (let x = 0; x < W; x++) {
+        const i = ix[x], a = fx[x];
+        rowX[x] = (d.vx[up + i] * (1 - a) + d.vx[up + i + 1] * a) * (1 - fy) + (d.vx[down + i] * (1 - a) + d.vx[down + i + 1] * a) * fy;
+        rowY[x] = (d.vy[up + i] * (1 - a) + d.vy[up + i + 1] * a) * (1 - fy) + (d.vy[down + i] * (1 - a) + d.vy[down + i + 1] * a) * fy;
+      }
+      const base = y * W;
+      for (let x = 0; x < W; x++) {
+        const px = Math.round(x - n * rowX[x]), py = Math.round(y - n * rowY[x]);
+        if (px >= 0 && py >= 0 && px < W && py < H) out[base + x] = grid[py * W + px];
+      }
+    }
+    return out;
+  }
+
   // The survey (see precip.js) for a moment between two hours.
   function between(surveys, t) {
     const i = surveys.findIndex(q => q.t >= t);
@@ -204,39 +303,67 @@
   const tidy = km => (km < 20 ? Math.max(1, Math.round(km)) : Math.round(km / 5) * 5);
   const cap = text => text[0].toUpperCase() + text.slice(1);
 
-  // How far to trust the projection this long ahead, going by how its last ones turned out. It's
-  // right about 8 times in 10 when a big system is passing and can be under 3 in 10 for scattered
-  // snow (8 cities, Dec 2026), so with too little falling to judge by, it gets little credit.
+  /*
+   * How far to trust the projection this long ahead, going by how its last ones turned out: half
+   * an hour, an hour and two hours ago. What it shows arriving and what it shows clearing are
+   * judged apart, because it's much better at the first. Checked around four cities on the night
+   * of 23 Dec 2026: an hour ahead, 43 to 68% of the arrivals it showed came, and 33 to 71% of the
+   * clearings. Two hours ahead (the drift carried on), 56 to 72% of arrivals where a big system
+   * was passing, 28% in scattered snow, and as few as 19% of clearings. So with too little on the
+   * move to judge by, it gets little credit.
+   */
   const ENOUGH = 40;
-  function trust(skill, ahead) {
-    const [half, hour] = [0, 1].map(i => (skill && skill[i] && skill[i].said >= ENOUGH ? skill[i].right / skill[i].said : 0.3));
-    return half + (hour - half) * Math.min(1, Math.max(0, ahead / (30 * MINUTE) - 1));
+  function trust(skill, ahead, clearing = false) {
+    const rate = i => { const r = skill && skill[i] && skill[i][clearing ? 'clear' : 'arrive']; return r && r.said >= ENOUGH ? r.right / r.said : 0.3; }, half = rate(0), hour = rate(1);
+    if (ahead <= 60 * MINUTE || !skill || skill.length < 3) return half + (hour - half) * Math.min(1, Math.max(0, ahead / (30 * MINUTE) - 1));
+    // Past the hour it can't be trusted more than the hour before it.
+    return hour + (Math.min(hour, rate(2)) - hour) * Math.min(1, ahead / (60 * MINUTE) - 1);
   }
 
   // hills: what your surroundings are getting when it isn't what you are, 'snow' higher up or 'rain' lower down.
-  function describe(f, { town, now, time, dist, odds = 0, theirs = false, slushy = false, hills = null }) {
+  // reach is how far ahead the projection looks, in words.
+  function describe(f, { town, now, time, dist, odds = 0, theirs = false, slushy = false, hills = null, reach = 'hour' }) {
     if (!f.covered) return `The radar isn’t covering ${town} right now, so an empty map doesn’t mean it’s dry.`;
     // The image is about 10 minutes old by the time it's published, so "soon" may be already.
     const sure = odds >= 0.6 ? 'should' : 'could', at = f.change <= now + 3 * MINUTE ? 'any minute' : `around ${time(f.change)}`;
     if (f.over) {
       const what = slushy && kindOf(f.over, theirs) === 'snow' ? wordsFor(f.over, theirs).replace('snow', 'wet snow') : wordsFor(f.over, theirs);
       return `${cap(what)} over ${town} now.` + (hills === 'snow' ? ' Higher ground nearby is more likely getting snow.' : hills === 'rain' ? ' Down by the water it’s more likely rain.' : '') +
-        (f.change ? ` It ${sure} ease off ${at}.` : f.looked ? ' It could last another hour or more.' : '');
+        (f.change ? ` It ${sure} ease off ${at}.` : f.looked ? ` It could last another ${reach} or more.` : '');
     }
     if (!f.near) return `Nothing is showing on the radar around ${town}.`;
     const near = `The closest is ${wordsFor(f.near.code, theirs)}, ${dist(tidy(f.near.km))} to the ${f.near.way}`;
     if (f.change) return `Nothing over ${town} right now, but ${plainFor(f.to, theirs)} ${sure} arrive ${at}. ${near}.`;
-    return `Nothing over ${town} right now. ${near}` + (f.looked ? ', and none of it looks set to reach you in the next hour.' : '.');
+    return `Nothing over ${town} right now. ${near}` + (f.looked ? `, and none of it looks set to reach you in the next ${reach}.` : '.');
+  }
+
+  // Whether a 5 km square has enough in it to count as wet.
+  const wet = (grid, x, y) => {
+    let n = 0;
+    for (let j = 0; j < 5; j++) for (let i = 0; i < 5; i++) if (grid[(y + j) * W + x + i]) n++;
+    return n >= 3;
+  };
+  // The sharper test of a projection. Of the squares where it had rain or snow arriving (dry when
+  // it was made, wet in the projection), how many got some? And of those it had clearing, how
+  // many did? was is the radar from when the projection was made. Only looks within 300 km of you.
+  function turnRate(projected, seen, was) {
+    const arrive = { said: 0, right: 0 }, clear = { said: 0, right: 0 };
+    for (let y = 0; y < H; y += 5) {
+      for (let x = 0; x < W; x += 5) {
+        if (Math.hypot(x + 2.5 - W / 2, y + 2.5 - H / 2) > 300) continue;
+        const p = wet(projected, x, y);
+        if (p === wet(was, x, y)) continue;
+        const t = p ? arrive : clear;
+        t.said++;
+        if (wet(seen, x, y) === p) t.right++;
+      }
+    }
+    return { arrive, clear };
   }
 
   // Of the 5 km squares where the projection put rain or snow, how many really had some?
   // Only looks within 300 km of you.
   function hitRate(projected, seen) {
-    const wet = (grid, x, y) => {
-      let n = 0;
-      for (let j = 0; j < 5; j++) for (let i = 0; i < 5; i++) if (grid[(y + j) * W + x + i]) n++;
-      return n >= 3;
-    };
     let said = 0, right = 0;
     for (let y = 0; y < H; y += 5) {
       for (let x = 0; x < W; x += 5) {
@@ -359,12 +486,12 @@
       }))));
     }
 
-    // Works out rain or snow for the hours the images cover. The last one looks an hour ahead, with
-    // the model's next temperatures corrected by how far off it is now.
+    // Works out rain or snow for the hours the images cover. The last two look one and two hours
+    // ahead, with the model's next temperatures corrected by how far off it is now.
     async function takeSurvey(area) {
       const hour = Math.floor((nowSec() - 7 * MINUTE) / HOUR) * HOUR, HR = 'HRDPS.CONTINENTAL';
-      const [now, then, dry, t925, t850, height, ...seen] = await Promise.all([
-        modelGrid(`${HR}_TT`, hour, area, 0.12), modelGrid(`${HR}_TT`, hour + HOUR, area, 0.12), modelGrid(`${HR}_ES`, hour, area, 0.2),
+      const [now, then, later, dry, t925, t850, height, ...seen] = await Promise.all([
+        modelGrid(`${HR}_TT`, hour, area, 0.12), modelGrid(`${HR}_TT`, hour + HOUR, area, 0.12), modelGrid(`${HR}_TT`, hour + 2 * HOUR, area, 0.12).catch(() => null), modelGrid(`${HR}_ES`, hour, area, 0.2),
         modelGrid(`${HR}.PRES_TT.925`, hour, area, 0.3), modelGrid(`${HR}.PRES_TT.850`, hour, area, 0.3), modelGrid('HRDPS-WEonG_2.5km_Orography', 0, area, 0.12),
         reports(hour, area, nowSec() - hour < 25 * MINUTE), reports(hour - HOUR, area), reports(hour - 2 * HOUR, area)
       ]);
@@ -379,6 +506,7 @@
       }
       const { off } = hours[2];
       hours.push({ t: hour + HOUR, off, ...P.survey({ ...model, ground: then }, off, COLS, ROWS, MESH, on) });
+      if (later) { await pause(0); hours.push({ t: hour + 2 * HOUR, off, ...P.survey({ ...model, ground: later }, off, COLS, ROWS, MESH, on) }); }
       return { hours, model };
     }
     function settle(slot) {
@@ -430,11 +558,12 @@
         const [, blind] = await Promise.all([fill(slots[BACK], area), queued(() => picture(BLIND, readAny, area, latest)).catch(() => null)]);
         await Promise.race([surveyed, pause(s.facts ? 20000 : 5000)]);
         if (!live()) return;
-        const seen = slots[BACK].grid, field = kindField(seen), ahead = slots.slice(BACK + 1);
+        const seen = slots[BACK].grid, field = kindField(seen), theirs = slots.slice(BACK + 1);
 
         const switchTo = async skill => {
           for (const x of slots) if (x.grid && x.cast !== s.cast) { settle(x); await pause(0); }
           if (!live()) return;
+          const ahead = slots.slice(BACK + 1);
           // Stay on the moment being looked at, unless that was simply the latest.
           const was = s.slots[s.at], same = was && s.at !== BACK ? slots.findIndex(x => x.t === was.t) : -1;
           Object.assign(s, { slots, latest, ref, blind, skill, at: same < 0 ? BACK : same });
@@ -444,13 +573,33 @@
           const ticks = $('radarTicks'), [from, to] = ticks.querySelectorAll('i');
           ticks.style.setProperty('--latest', `${BACK / (slots.length - 1) * 100}%`);
           from.textContent = time(slots[0].t); to.textContent = ahead.length ? time(slots[slots.length - 1].t) : '';
+          s.reach = ahead.length && ahead[ahead.length - 1].t - latest > 90 * MINUTE ? 'two hours' : 'hour';
           map.redraw(); say(); onChange();
         };
         if (!s.facts) await switchTo(null);      // first visit: show what's falling before the rest arrives
 
         // What it projects next, and how its projections for this moment turned out.
-        const checks = ref ? [30, 60].map(m => queued(() => picture(AHEAD, readRate, area, latest, latest - m * MINUTE)).then(g => hitRate(g, seen), () => null)) : [];
-        await Promise.allSettled(ahead.map(x => fill(x, area, field)));
+        // Each is set against the radar from when it was made, to see what it had arriving and clearing.
+        const lookBack = async (frames, make) => { const then = slots[BACK - frames]; await fill(then, area); return turnRate(await make(), seen, then.grid); };
+        const checks = ref ? [5, 10].map(k => lookBack(k, () => queued(() => picture(AHEAD, readRate, area, latest, latest - k * STEP))).catch(() => null)) : [];
+        // And the same for the drift carried on: what this would have made of now, starting two hours ago.
+        const before = latest - FAR * STEP;
+        if (ref) checks.push(lookBack(FAR, async () => {
+          const [a, b] = await Promise.all([ON - 6, ON].map(k => queued(() => picture(AHEAD, readRate, area, before + k * STEP, before))));
+          return carry(b, drift(a, b, 6), FAR - ON);
+        }).catch(() => null));
+        await Promise.allSettled(theirs.map(x => fill(x, area, field)));
+        // Past Environment Canada's last image, carry it on the way things are drifting.
+        const end = theirs[theirs.length - 1], mid = theirs[theirs.length - 7];
+        if (end && mid && end.grid && mid.grid && end.t - mid.t === 6 * STEP) {
+          let flow = null;
+          for (let t = end.t + STEP, n = 1; t <= latest + FAR * STEP; t += STEP, n++) {
+            const key = `${t}|${ref}|carried`;
+            if (!had.has(key)) { flow = flow || drift(mid.grid, end.grid, 6); await pause(0); }
+            slots.push(had.get(key) || { key, t, ref, grid: carry(end.grid, flow, n), wait: null, missing: false, cast: 0, carried: true });
+            if (!live()) return;
+          }
+        }
         const skill = await Promise.all(checks);
         await surveyed;
         if (!live()) return;
@@ -490,12 +639,13 @@
       const old = nowSec() - s.latest > OLD, ours = !s.theirs && s.facts ? surroundings() : {};
       $('radarText').textContent = !served(s.place) ? `Environment Canada’s radar covers Canada and nearby parts of the United States, so there’s no map for ${town()}.`
         : s.facts && old ? `The newest radar image is from ${time(s.latest)}, so it can’t say what’s falling now.`
-        : s.facts ? describe(s.facts, { town: town(), now: nowSec(), time, dist, odds: trust(s.skill, s.facts.change - s.latest), theirs: s.theirs, ...ours })
+        : s.facts ? describe(s.facts, { town: town(), now: nowSec(), time, dist, odds: trust(s.skill, s.facts.change - s.latest, !!s.facts.over), theirs: s.theirs, reach: s.reach, ...ours })
         : s.failed ? 'The radar didn’t load. Environment Canada’s service may be busy, so this will try again in a couple of minutes.' : 'Loading the radar…';
-      const [half, hour] = s.skill || [], share = r => `${Math.round(r.right / r.said * 20) * 5}%`;
-      $('radarCheck').textContent = !half || !hour || old ? ''
-        : Math.min(half.said, hour.said) < ENOUGH ? 'There’s too little falling nearby to check how good it is right now.'
-        : `Checked just now: where it put rain or snow half an hour ahead, it was right ${share(half)} of the time. An hour ahead, ${share(hour)}.`;
+      const [, hour, two] = s.skill || [], share = r => `${Math.round(r.right / r.said * 20) * 5}%`, enough = r => r && r.said >= ENOUGH;
+      const told = k => [k && enough(k.arrive) && `${share(k.arrive)} of what it showed arriving came`, k && enough(k.clear) && `${share(k.clear)} of what it showed clearing cleared`].filter(Boolean).join(', and ');
+      $('radarCheck').textContent = !s.skill || old ? ''
+        : !told(hour) && !told(two) ? 'There’s too little on the move nearby to check how good the projection is right now.'
+        : 'Checked just now. ' + [told(hour) && `An hour ahead, ${told(hour)}.`, told(two) && `Two hours ahead, ${told(two)}.`].filter(Boolean).join(' ');
       $('kindNote').textContent = !s.surveys.length
         ? (s.noTemps ? 'The thermometer readings didn’t load, so this is Environment Canada’s own call on rain or snow.' : '')
         : 'Environment Canada’s radar decides rain or snow from the temperature its computer model expected. This map goes by real thermometers, how warm the air is higher up, and what airport observers report.';
@@ -604,7 +754,7 @@
       if (!s.theirs && s.surveys.length && v.z > 8.4) paintHills(v, slot, ink);
       if (slot.ref) hatch('destination-out', gaps, v, a);
       // Projections are striped, and fade the further ahead they look.
-      g.globalAlpha = slot.ref ? 1 - 0.45 * (slot.t - s.latest) / (ON * STEP) : 1;
+      g.globalAlpha = slot.ref ? 1 - 0.5 * (slot.t - s.latest) / (FAR * STEP) : 1;
       g.drawImage(easel.canvas, 0, 0, v.w, v.h);
       g.globalAlpha = 1;
     }
@@ -855,7 +1005,7 @@
     create,
     parts: {
       W, H, BACK, MESH, COLS, ROWS, pack, code, kindOf, wordsFor, readKind, readRate, decode, kindField, dress, between, blend, recast, spotIn, overhead, closest, way, facts,
-      trust, describe, hitRate, theirCall, span, areaAround, awayFrom, served
+      trust, describe, hitRate, turnRate, theirCall, span, areaAround, awayFrom, served, ON, FAR, squares, drift, carry
     }
   };
 })(typeof window === 'undefined' ? globalThis : window);
