@@ -1,0 +1,15 @@
+{
+  "name": "Track Record weather",
+  "short_name": "Track Record",
+  "description": "A forecast that checks seven others against real thermometers near you, and follows the ones that have been right.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#0d2532",
+  "theme_color": "#0b1a33",
+  "icons": [
+    { "src": "icons/icon-192.png", "sizes": "192x192", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "any" },
+    { "src": "icons/icon-512.png", "sizes": "512x512", "type": "image/png", "purpose": "maskable" }
+  ]
+}

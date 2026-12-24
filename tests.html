@@ -1,0 +1,544 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Weather tests</title>
+<style>body{font:16px/1.5 system-ui;margin:2rem;max-width:70ch}.bad{color:#b00020;font-weight:700}li{margin:.15rem 0}</style>
+<h1 id="sum">Running…</h1>
+<ul id="out"></ul>
+<script>
+// Frames come from a timer here, so the map tests also run where the browser isn't drawing.
+window.requestAnimationFrame = f => setTimeout(() => f(performance.now()), 15);
+</script>
+<script src="precip.js"></script>
+<script src="engine.js"></script>
+<script src="map.js"></script>
+<script src="radar.js"></script>
+<script src="scene.js"></script>
+<script>
+const E = window.Engine, results = [];
+function test(name, fn) {
+  try { fn(); results.push({ name, ok: true }); }
+  catch (e) { results.push({ name, ok: false, why: e.message }); }
+}
+const eq = (a, b) => { if (JSON.stringify(a) !== JSON.stringify(b)) throw new Error(`got ${JSON.stringify(a)}, wanted ${JSON.stringify(b)}`); };
+const near = (a, b, tol) => { if (!(Math.abs(a - b) <= tol)) throw new Error(`got ${a}, wanted ${b} ± ${tol}`); };
+const yes = (v, why) => { if (!v) throw new Error(why); };
+const N = E.MODELS.length, T0 = 1760000000 - (1760000000 % E.DAY);
+
+// Same "random" numbers every run.
+function rng(seed) { return () => { seed = (seed * 1664525 + 1013904223) % 4294967296; return seed / 4294967296; }; }
+
+test('station codes: rain, snow and look-alikes', () => {
+  eq(E.precipKind('-RA BR'), 'rain'); eq(E.precipKind('+TSRA'), 'rain'); eq(E.precipKind('-DZ'), 'rain');
+  eq(E.precipKind('SN FZFG'), 'snow'); eq(E.precipKind('-RASN'), 'snow');
+  eq(E.precipKind(''), null); eq(E.precipKind('BR'), null); eq(E.precipKind('VCSH'), null);
+  eq(E.precipKind('BLSN'), null); eq(E.precipKind('TS'), null);
+});
+
+test('station file: times are UTC, blanks stay blank', () => {
+  const o = E.parseObs('station,valid,tmpc,wxcodes,p01m\nX,2026-12-20 00:53,3.89,-RA,0.00\nX,2026-12-20 01:53,,,\n');
+  eq(o.length, 2); eq(o[0].id, 'X'); eq(o[0].t, Date.UTC(2026, 11, 20, 0, 53) / 1000); eq(o[0].kind, 'rain'); eq(o[1].temp, null); eq(o[1].kind, null);
+});
+
+test('readings match the nearest whole hour', () => {
+  const h = E.hourlyTemps([{ t: T0 + 53 * 60, temp: 5 }, { t: T0 + 65 * 60, temp: 9 }, { t: T0 + 62 * 60, temp: 6 }]);
+  eq([...h.entries()].map(([t, v]) => [t - T0, v.temp]), [[3600, 6]]);
+});
+
+test('rain stamped 03:00 belongs to the 00:00–03:00 block', () => {
+  const b = E.blockTotals([1, 2, 3, 4, 5, 6].map(h => T0 + h * 3600), [[1, 1, 1, 0, 0, 0]], 0);
+  eq(b.get(T0).mm, [3]); eq(b.get(T0 + E.BLOCK).mm, [0]);
+});
+
+test('blocks line up with local clock time', () => {
+  const off = -6 * 3600, k = E.blockOf(T0 + 7 * 3600, off);
+  eq(((k + off) % E.BLOCK + E.BLOCK) % E.BLOCK, 0);
+});
+
+test('a part-covered block is unknown, not dry', () => {
+  eq(E.blockTotals([T0 + 3600], [[0]], 0).get(T0).mm, [null]);
+});
+
+test('negative rainfall from the archive counts as zero', () => {
+  eq(E.blockTotals([1, 2, 3].map(h => T0 + h * 3600), [[-0.5, 0.3, -0.1]], 0).get(T0).mm, [0.3]);
+});
+
+// A made-up climate where the truth is known.
+function world(days, seed) {
+  const r = rng(seed), noise = s => (r() + r() + r() - 1.5) * s, temp = [], rain = [];
+  const bias = [3, 0, 0, 0, 0, 0, 0], spread = [0.6, 3, 3, 3, 3, 3, 3];
+  for (let h = 0; h < days * 24; h++) {
+    const obs = 10 + 5 * Math.sin(h / 24 * 2 * Math.PI);
+    temp.push({ t: T0 + h * 3600, obs, f: bias.map((b, m) => obs + b + noise(spread[m])) });
+  }
+  for (let k = 0; k < days * 8; k++) {
+    const obs = r() < 0.3;
+    // Model 0 is right 95% of the time; the rest are coin tosses.
+    rain.push({ t: T0 + k * E.BLOCK, obs, w: 1, mm: bias.map((_, m) => ((m === 0 ? r() < 0.95 : r() < 0.5) ? obs : !obs) ? 2 : 0) });
+  }
+  return { 1: { temp, rain }, 3: { temp, rain }, 5: { temp, rain } };
+}
+
+test('a model that runs warm is corrected, then trusted', () => {
+  const w = world(40, 7), m = E.trainTemp(w[1].temp, T0 + 40 * E.DAY, 0);
+  near(m.bias[0][1], 3, 0.35);
+  yes(m.weight[0] > 0.5, `steady model only got ${m.weight[0].toFixed(2)}`);
+  near(m.weight.reduce((a, b) => a + b, 0), 1, 1e-9);
+});
+
+test('reliable rain model earns the most trust', () => {
+  const m = E.trainRain(world(40, 11)[1].rain, T0 + 40 * E.DAY);
+  yes(m.weight[0] === Math.max(...m.weight) && m.weight[0] > 0.3, JSON.stringify(m.weight));
+});
+
+test('rain chances stay between 0 and 1 and rise with agreement', () => {
+  const m = E.trainRain(world(40, 5)[1].rain, T0 + 40 * E.DAY);
+  const p = [0, 3, 7].map(n => E.predictRain(m, Array.from({ length: N }, (_, i) => (i < n ? 2 : 0))));
+  yes(p.every(v => v >= 0 && v <= 1), p.join()); yes(p[0] < 0.2 && p[2] > 0.6, p.join());
+});
+
+test('the replay beats every raw model in a world where it should', () => {
+  const b = E.backtest(world(40, 3), 1, 0);
+  yes(b.models.every(m => b.blend.off < m.off), `blend ${b.blend.off}, models ${b.models.map(m => m.off.toFixed(2))}`);
+  eq(b.models[0].hours, b.blend.hours);
+});
+
+test('the replay never sees the future', () => {
+  const clean = E.backtest(world(30, 9), 3, 0), w = world(30, 9);
+  // Scramble the final day only. Every earlier day must score exactly the same.
+  const lastDay = T0 + 29 * E.DAY;
+  w[3].temp.forEach(r => { if (r.t >= lastDay) r.obs += 50; });
+  const cut = h => ({ 3: { temp: h[3].temp.filter(r => r.t < lastDay), rain: h[3].rain.filter(r => r.t < lastDay) } });
+  eq(E.backtest(cut(w), 3, 0).blend.off, E.backtest(cut(world(30, 9)), 3, 0).blend.off);
+  yes(E.backtest(w, 3, 0).blend.off > clean.blend.off, 'scrambling had no effect at all');
+});
+
+test('too little history gives no score rather than a made-up one', () => {
+  eq(E.backtest(world(6, 1), 1, 0), null); eq(E.backtest({ 1: { temp: [], rain: [] } }, 1, 0), null);
+});
+
+test('your thermometer: cautious at first, ignores one wild reading', () => {
+  const r = (d, i) => ({ t: T0 - i * 3600, temp: 10 + d, base: 10 });
+  near(E.homeOffset([r(-3, 1)], T0).value, -1, 1e-9);
+  near(E.homeOffset([-2, -2, -2, -2, 25].map(r), T0).value, -2 * 5 / 7, 1e-9);
+  eq(E.homeOffset([], T0), { value: 0, count: 0 });
+});
+
+test('your reports: rain counts fully, dry counts less, one per block', () => {
+  const r = (h, sky) => ({ t: T0 + h * 3600, sky, calls: [0] });
+  eq(E.reportBlocks([r(0, 'dry'), r(1, 'rain'), r(2, 'dry'), r(4, 'dry')], 0, T0 + E.DAY).map(b => [b.t - T0, b.obs, b.w]), [[0, true, 3], [E.BLOCK, false, 1]]);
+});
+
+test('blend of records covers every distance ahead', () => {
+  for (const d of [-0.1, 0, 0.5, 1, 1.7, 3, 4.2, 5, 7]) near(E.leadMix(d * E.DAY).reduce((s, x) => s + x[1], 0), 1, 1e-9);
+});
+
+test('a fresh reading pulls the next few hours, then lets go', () => {
+  const hourly = { time: Array.from({ length: 49 }, (_, i) => T0 + i * 3600) };
+  E.MODELS.forEach(m => { hourly[`temperature_2m_${m.id}`] = hourly.time.map(() => 12); });
+  const skill = E.learn(null, [], 0, T0), plain = E.forecast({ hourly }, skill, 0, 0, T0);
+  const miss = E.missAt(plain.hours, { t: T0 + 1800, temp: 9 });
+  eq(miss.t, T0 + 1800); near(miss.value, 3, 1e-9);
+  const f = E.forecast({ hourly }, skill, 0, 0, T0, miss).hours;
+  near(f[1].temp, 9.24, 0.05); near(f[48].temp, 12, 0.01); near(f[1].base, 12, 1e-9);
+  eq(E.missAt(plain.hours, { t: T0 + 1800, temp: -40 }), null); eq(E.missAt(plain.hours, { t: T0 - 9999, temp: 9 }), null);
+});
+
+test('an area-wide miss is not blamed on your spot', () => {
+  const hours = [{ t: T0, base: 12 }, { t: T0 + 3600, base: 14 }], t = T0 + 1800;
+  near(E.expectedAt(hours, t, null), 13, 1e-9);
+  const base = E.expectedAt(hours, t, { t, value: 3 });
+  near(base, 10, 1e-9);
+  near(E.homeOffset([{ t, temp: 10, base }], t).value, 0, 1e-9);
+});
+
+test('forecast still works with no history and a missing model', () => {
+  const hourly = { time: Array.from({ length: 24 }, (_, i) => T0 + i * 3600) };
+  E.MODELS.forEach((m, k) => {
+    if (k === 6) return;
+    hourly[`temperature_2m_${m.id}`] = hourly.time.map(() => 10 + k);
+    hourly[`precipitation_${m.id}`] = hourly.time.map(() => 1);
+  });
+  const f = E.forecast({ hourly }, E.learn(null, [], 0, T0), 0, 0, T0);
+  eq(f.hours.length, 24); near(f.hours[0].temp, 12.5, 1e-9); eq([f.hours[0].lo, f.hours[0].hi], [10, 15]);
+  const full = f.blocks.filter(b => b.of === 6); yes(full.length >= 7 && full.every(b => b.kind === 'rain' && b.p > 0.7), JSON.stringify(full[0]));
+});
+
+// A day of steady weather that every model agrees on.
+function steady(temp, snowShare, mm = 1) {
+  const hourly = { time: Array.from({ length: 49 }, (_, i) => T0 + i * 3600) }, all = v => hourly.time.map((_, i) => (typeof v === 'function' ? v(i) : v));
+  E.MODELS.forEach(m => Object.assign(hourly, { [`temperature_2m_${m.id}`]: all(temp), [`dew_point_2m_${m.id}`]: all(typeof temp === 'function' ? temp : temp - 0.3), [`precipitation_${m.id}`]: all(mm), [`snowfall_${m.id}`]: all(typeof snowShare === 'function' ? i => snowShare(i) * 0.7 * mm : snowShare * 0.7 * mm) }));
+  return { hourly };
+}
+const plain = E.learn(null, [], 0, T0);
+
+test('forecast: snow, rain, freezing rain and toss-ups', () => {
+  const kind = (t, s) => E.forecast(steady(t, s), plain, 0, 0, T0).blocks[2].kind;
+  eq([kind(-4, 1), kind(5, 0), kind(-1.5, 0), kind(1, 0.5)], ['snow', 'rain', 'freezing', 'mixed']);
+});
+
+test('forecast: a storm that changes over is snow first, then rain', () => {
+  const f = E.forecast(steady(i => -2 + i * 0.3, i => (i < 12 ? 1 : 0)), plain, 0, 0, T0), kinds = f.blocks.slice(0, 8).map(b => b.kind);
+  eq([kinds[0], kinds[1], kinds[6], kinds[7]], ['snow', 'snow', 'rain', 'rain']);
+});
+
+test('forecast: what the thermometers see now counts for the next few hours only', () => {
+  const calm = E.forecast(steady(0.9, 0.5), plain, 0, 0, T0), told = E.forecast(steady(0.9, 0.5), plain, 0, 0, T0, null, { t: T0 + 1800, lean: -4 });
+  yes(told.hours[1].snow < calm.hours[1].snow - 0.3, 'no effect in the first hour'); near(told.hours[30].snow, calm.hours[30].snow, 0.01);
+});
+
+test('less sure about snow the further out it is', () => {
+  const f = E.forecast(steady(-3, 1), plain, 0, 0, T0 - 5 * E.DAY).blocks[3], g = E.forecast(steady(-3, 1), plain, 0, 0, T0).blocks[3]; yes(f.snowy < g.snowy && f.kind === 'snow', `${f.snowy} against ${g.snowy}`);
+});
+
+test('models earn their say on rain or snow, and lose it', () => {
+  const start = E.kindSay(null), good = Array.from({ length: N }, () => ({ right: 0, n: 0 })); good[6] = { right: 95, n: 100 }; good[3] = { right: 30, n: 100 };
+  yes(start[3] > start[4] && start[6] === 0, 'starting ratings'); const now = E.kindSay(good); yes(now[6] > 1.5 && now[3] === 0 && now[2] === start[2], JSON.stringify(now));
+  eq([E.snowShare(1, 0.7), E.snowShare(2, 0.7), E.snowShare(0, 0), E.snowShare(1, null)], [1, 0.5, null, null]);
+});
+
+test('airport codes: plain rain and plain snow only', () => {
+  eq(['-SN', 'SHSN BLSN', '-RA BR', 'FZRA', '-RASN', 'PLSN', 'BLSN', 'BR', ''].map(E.plainKind), ['snow', 'snow', 'rain', 'rain', null, null, null, null, null]);
+});
+
+test('scoring rain or snow: ours follows the model that’s been right', () => {
+  // 40 days just above freezing. GEM always calls it right, the others toss a coin.
+  const r = rng(4), hours = 40 * 24, time = Array.from({ length: hours }, (_, i) => T0 + i * 3600), truth = Array.from({ length: 40 * 4 }, () => r() < 0.5), was = i => truth[Math.floor(i / 6)], hourly = { time };
+  E.MODELS.forEach((m, k) => Object.assign(hourly, { [`temperature_2m_previous_day1_${m.id}`]: time.map(() => 1), [`dew_point_2m_previous_day1_${m.id}`]: time.map(() => 0.5), [`precipitation_previous_day1_${m.id}`]: time.map(() => 1), [`snowfall_previous_day1_${m.id}`]: time.map((_, i) => ((k === 3 ? was(i) : r() < 0.5) ? 0.7 : 0)) }));
+  const obs = time.map((t, i) => ({ id: 'A', t, temp: 1, kind: was(i) ? 'snow' : 'rain', plain: was(i) ? 'snow' : 'rain', coded: true })), j = E.judgeKinds({ hourly }, obs, 0);
+  eq(j.models[3].right, j.models[3].n); near(j.models[0].right / j.models[0].n, 0.5, 0.06); yes(j.ours.n > 500 && j.ours.right / j.ours.n > 0.85, `${j.ours.right} of ${j.ours.n}`);
+  // Side by side on the hours both made a call: all of ours, since every model expects something every hour here.
+  eq([j.vs[3].n, j.vs[3].theirs, j.vs[3].ours], [j.ours.n, j.ours.n, j.ours.right]); yes(j.vs[0].theirs < j.vs[0].ours, 'ours should beat a coin toss on the same hours');
+});
+
+test('wind: averaged the right way round north, and gusts never below the wind', () => {
+  const b = E.breeze([20, 20, null], [30, null, null], [350, 10, 180]); near(b.wind, 20, 1e-9); eq(b.gust, 30); yes(b.from < 1 || b.from > 359, `from ${b.from}`);
+  eq(E.breeze([30], [10], [90]).gust, 30); eq(E.breeze([null], [null], [null]), { wind: null, gust: null, from: null });
+  const hourly = { time: [T0, T0 + 3600] }; E.MODELS.forEach(m => Object.assign(hourly, { [`temperature_2m_${m.id}`]: [5, 5], [`wind_speed_10m_${m.id}`]: [24, 24], [`wind_gusts_10m_${m.id}`]: [50, 50], [`wind_direction_10m_${m.id}`]: [225, 225] }));
+  const h = E.forecast({ hourly }, E.learn(null, [], 0, T0), 0, 0, T0).hours[0]; eq([h.wind, h.gust, Math.round(h.from)], [24, 50, 225]);
+});
+
+test('feels like: wind chill in the cold, humidex in the heat, nothing in between', () => {
+  near(E.feels(-10, -14, 30), -19.5, 0.1); near(E.feels(30, 20, 10), 37.6, 0.1); eq(E.feels(12, 8, 40), 12); eq(E.feels(-10, -14, 2), -10);
+  yes(E.feels(4, 2, 6) <= 4 && E.feels(22, 2, 6) >= 22, 'it should never feel warmer in a cold wind, or cooler in dry heat');
+});
+
+test('official warnings: the worst first, one of each, and none that are over', () => {
+  const f = (name, type, colour, more) => ({ properties: { alert_name_en: name, alert_type: type, risk_colour_en: colour, alert_text_en: ' Text \n', feature_name_en: 'Halifax', publication_datetime: new Date(T0 * 1000).toISOString(), expiration_datetime: new Date((T0 + 9000) * 1000).toISOString(), status_en: 'continued', ...more } });
+  const w = E.readWarnings([f('special weather statement', 'statement', null), f('rainfall warning', 'warning', 'yellow'), f('wind warning', 'warning', 'orange'), f('wind warning', 'warning', 'orange'),
+    f('fog advisory', 'advisory', 'yellow', { status_en: 'ended' }), f('snow squall watch', 'watch', 'yellow', { expiration_datetime: new Date((T0 - 60) * 1000).toISOString() })], T0);
+  eq(w.map(x => x.name), ['wind warning', 'rainfall warning', 'special weather statement']); eq([w[0].colour, w[2].colour, w[0].text, w[0].from], ['orange', null, 'Text', T0]); eq(E.readWarnings([], T0), []);
+});
+
+test('distance and nearest station', () => {
+  near(E.km({ lat: 51.5, lon: 0 }, { lat: 48.86, lon: 2.35 }), 338, 6);
+  const s = (sid, lon, online = true) => ({ properties: { sid, sname: sid, elevation: 0, online }, geometry: { coordinates: [lon, 0] } });
+  eq(E.nearest({ features: [s('far', 5), s('b', 0.3), s('shut', 0.05, false), s('a', 0.1)] }, { lat: 0, lon: 0 }, 3, 120).map(x => x.id), ['a', 'b']);
+});
+
+test('temperature and weather can come from different stations', () => {
+  const near = ['A', 'B', 'C'].map(id => ({ id }));
+  const make = (id, n, coded) => Array.from({ length: n }, (_, i) => ({ id, t: T0 + i * 3600, temp: 5, kind: null, coded: coded && i % 5 === 0 }));
+  // A never reports weather, B is patchy, C does both.
+  const p = E.pickStations(near, [...make('A', 100, false), ...make('B', 30, true), ...make('C', 100, true)], 100);
+  eq([p.station.id, p.rainStation.id], ['A', 'C']);
+  eq(E.pickStations(near, make('A', 100, false), 100).rainStation, null);
+  eq(E.pickStations(near, [], 100), { station: null, rainStation: null });
+});
+
+test('rain is judged where rain is reported', () => {
+  const time = [1, 2, 3, 4, 5, 6].map(h => T0 + h * 3600);
+  const prev = v => ({ hourly: { time, ...Object.fromEntries(E.LEADS.map(d => [`${v}_previous_day${d}_${E.MODELS[0].id}`, time.map(() => 2)])) } });
+  const silent = time.map(t => ({ id: 'A', t, temp: 5, kind: null, coded: false }));
+  const wet = time.map(t => ({ id: 'B', t: t - 60, temp: 9, kind: 'rain', coded: true }));
+  const h = E.buildHistory(prev('temperature_2m'), silent, 0, prev('precipitation'), wet);
+  eq(h[1].temp.map(r => r.obs), [5, 5, 5, 5, 5, 5]);
+  eq(h[1].rain.map(r => [r.t - T0, r.obs, r.mm[0]]), [[0, true, 6], [E.BLOCK, true, 6]]);
+  eq(E.buildHistory(prev('temperature_2m'), silent, 0)[1].rain, []);
+});
+
+// ---------- Radar ----------
+
+const Y = window.Slippy.parts, W = window.Precip, R = window.Radar.parts, rainy = n => R.code('rain', n), snowy = n => R.code('snow', n);
+const spot = (east, south) => (R.H / 2 + south) * R.W + R.W / 2 + east;
+// A radar image with square patches on it, each [km east, km south, size, what].
+function sky(...patches) {
+  const g = new Uint8Array(R.W * R.H);
+  for (const [e, s, size, c] of patches) for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) g[spot(e - (size >> 1) + x, s - (size >> 1) + y)] = c;
+  return g;
+}
+
+test('radar colours: exact, a shade off, and see-through', () => {
+  eq(R.readKind(154, 253, 154), rainy(1)); eq(R.readKind(1, 127, 1), rainy(3)); eq(R.readKind(126, 224, 235), snowy(1));
+  eq(R.kindOf(R.readKind(254, 30, 13)), 'freezing'); eq([R.readRate(152, 203, 254), R.readRate(0, 203, 0), R.readRate(254, 0, 0)], [1, 2, 3]);
+  eq([...R.decode(Uint8ClampedArray.of(154, 253, 154, 255, 0, 0, 0, 0, 70, 165, 239, 255), R.readKind)], [rainy(1), 0, snowy(2)]);
+});
+
+test('radar: a speck over you isn’t rain, a patch is', () => {
+  eq(R.overhead(sky([0, 0, 1, rainy(1)])), 0); eq(R.overhead(sky([0, 0, 6, rainy(2)])), rainy(2)); eq(R.overhead(sky([20, 0, 6, rainy(2)])), 0);
+});
+
+test('radar: finds the closest patch and skips specks', () => {
+  const c = R.closest(sky([30, 0, 3, rainy(1)], [-60, 60, 12, snowy(2)]));
+  near(c.km, 79, 3); eq([c.way, c.code], ['southwest', snowy(2)]); eq(R.closest(sky()), null);
+  eq([[0, -1], [1, -1], [1, 0], [1, 1], [0, 1], [-1, 1], [-1, 0], [-1, -1]].map(d => R.way(...d)), ['north', 'northeast', 'east', 'southeast', 'south', 'southwest', 'west', 'northwest']);
+});
+
+test('radar: spots when it starts or stops, and ignores a blip', () => {
+  const dry = sky(), wet = sky([0, 0, 20, snowy(1)]), at = (...g) => g.map((grid, i) => ({ t: T0 + (i + 1) * 360, grid }));
+  const f = (...a) => { const x = R.facts(...a, null); return [x.change && x.change - T0, x.to]; };
+  eq(f(dry, at(dry, wet, wet)), [720, snowy(1)]); eq(f(wet, at(wet, dry, dry)), [720, 0]); eq(f(dry, at(dry, wet, dry, dry)), [null, 0]);
+  eq(R.facts(dry, [], sky().fill(1)).covered, false); eq(R.facts(dry, [], sky()).covered, true);
+});
+
+test('radar in words', () => {
+  const o = { town: 'Halifax', now: T0, time: t => `+${(t - T0) / 60}`, dist: k => `${Math.round(k)} km` };
+  const say = (f, odds) => R.describe({ covered: true, over: 0, near: null, change: null, to: 0, looked: true, ...f }, { ...o, odds });
+  eq(say({}), 'Nothing is showing on the radar around Halifax.');
+  eq(say({ over: snowy(1) }), 'Light snow over Halifax now. It could last another hour or more.');
+  const both = R.pack(1, 1, 2), tell = more => R.describe({ covered: true, over: both, looked: false }, { ...o, ...more });
+  eq(tell({ hills: 'snow' }), 'Light rain over Halifax now. Higher ground nearby is more likely getting snow.'); eq(tell({ theirs: true }), 'Light snow over Halifax now.');
+  eq(R.describe({ covered: true, over: snowy(2), looked: false }, { ...o, slushy: true, hills: 'rain' }), 'Wet snow over Halifax now. Down by the water it’s more likely rain.');
+  eq(say({ over: rainy(3), change: T0 + 1200 }, 0.8), 'Heavy rain over Halifax now. It should ease off around +20.');
+  const near = { code: rainy(1), km: 23, way: 'west' };
+  eq(say({ near, change: T0 + 3000, to: snowy(2) }), 'Nothing over Halifax right now, but snow could arrive around +50. The closest is light rain, 25 km to the west.');
+  eq(say({ near, change: T0 - 60, to: snowy(1) }, 0.7), 'Nothing over Halifax right now, but snow should arrive any minute. The closest is light rain, 25 km to the west.');
+  eq(say({ near }), 'Nothing over Halifax right now. The closest is light rain, 25 km to the west, and none of it looks set to reach you in the next hour.');
+  yes(say({ covered: false }).includes('doesn’t mean it’s dry'), say({ covered: false }));
+});
+
+test('projection: rain or snow follows whatever is falling closest', () => {
+  const g = R.dress(sky([-150, 0, 10, 2], [150, 0, 10, 1]), R.kindField(sky([-200, 0, 40, rainy(1)], [200, 0, 40, snowy(3)])));
+  eq([g[spot(-150, 0)], g[spot(150, 0)], g[spot(0, -300)]], [rainy(2), snowy(1), 0]);
+});
+
+test('projection score: all right, half right, all wrong', () => {
+  const a = sky([0, 0, 50, rainy(1)]), share = b => { const s = R.hitRate(a, b); return s.right / s.said; };
+  eq(share(a), 1); near(share(sky([25, 0, 50, rainy(1)])), 0.5, 0.06); eq(share(sky()), 0); eq(R.hitRate(sky(), a), { said: 0, right: 0 });
+});
+
+test('the projection is trusted as far as it has just been right', () => {
+  const s = [{ said: 100, right: 80 }, { said: 100, right: 60 }];
+  eq([600, 1800, 2700, 3600, 4200].map(a => +R.trust(s, a).toFixed(2)), [0.8, 0.8, 0.7, 0.6, 0.6]);
+  eq(R.trust([{ said: 10, right: 10 }, null], 1800), 0.3); eq(R.trust(null, 1800), 0.3);
+});
+
+test('radar times are read from the service', () => {
+  const xml = '<Dimension name="time" units="ISO8601" default="2026-12-23T22:00:00Z" nearestValue="0">2026-12-23T19:00:00Z/2026-12-23T22:00:00Z/PT6M</Dimension>';
+  eq(R.span(xml, 'time'), { start: Date.UTC(2026, 11, 23, 19) / 1000, end: Date.UTC(2026, 11, 23, 22) / 1000 });
+});
+
+test('the map, the radar and the distances all line up', () => {
+  const hfx = { lat: 44.64269, lon: -63.57688 }, whole = 2 * Math.PI * 6378137;
+  for (const b of [0, 90, 200]) near(E.km(hfx, R.awayFrom(hfx, 100, b)), 100, 0.1);
+  const area = R.areaAround(hfx), [x0, y0, x1, y1] = area.box.split(',').map(Number), me = Y.toWorld(hfx.lat, hfx.lon);
+  near((x0 + x1) / 2 / whole + 0.5, me.x, 1e-6); near(0.5 - (y0 + y1) / 2 / whole, me.y, 1e-6);
+  near(E.km(hfx, { lat: hfx.lat, lon: area.west }), R.W / 2, 3);
+  const p = area.find(hfx.lat, hfx.lon); near(p.x, R.W / 2, 0.01); near(p.y, R.H / 2, 0.01);
+  const back = area.place(p.x, p.y); near(back.lat, hfx.lat, 1e-6); near(back.lon, hfx.lon, 1e-6);
+});
+
+// ---------- Rain or snow ----------
+
+// A made-up model with the same weather everywhere.
+const flat = v => ({ w: 3, h: 3, data: new Float32Array(9).fill(v), lon: -66, lat: 47, dLon: 2, dLat: 2 });
+const world1 = (ground, up = -5) => ({ ground: flat(ground), dry: flat(0), t925: flat(up), t850: flat(up), height: flat(0) });
+const station = (id, lat, lon, t, more) => ({ id, lat, lon, z: 0, t, dew: t, wet: t, seen: null, observer: !!more, ...more });
+
+test('wet-bulb temperature', () => {
+  near(W.wetBulb(2, 2), 2, 0.02); near(W.wetBulb(20, 10, 1013), 14.1, 0.2); near(W.wetBulb(3, -3), 0.7, 0.2);
+  yes(W.wetBulb(1, 5) <= 1.01, 'a dew point above the temperature is a sensor error, not a warmer reading');
+});
+
+test('rain or snow: cold, mild, and the tricky middle', () => {
+  const kind = (wet, t925, t850, air = wet) => W.KINDS[W.verdict(W.lean(wet, t925, t850), air)];
+  eq([kind(-4, -6, -8), kind(4, 0, 0), kind(3, -5, -5)], ['snow', 'rain', 'rain']);
+  // The same 0.8° at the ground: snow under cold air, rain under mild air.
+  eq([kind(0.8, -6, -7), kind(0.8, 1, 1)], ['snow', 'rain']);
+  // Rain only freezes where it lands if the air itself is at 0° or below, however low the wet-bulb.
+  eq([kind(-2, 5, 6), kind(-0.4, 5, 6, 0.3)], ['freezing', 'rain']); yes(W.chance(W.lean(0.7, -3, -4)) > 0.3 && W.chance(W.lean(0.7, -3, -4)) < 0.75, 'near the line it shouldn’t sound sure');
+});
+
+test('airport observers’ codes', () => {
+  eq([[65], [79, 128], [72, 10], [58, 79], [65, 79], [94], [105], [125], [300], []].map(c => W.seenKind(...c)), ['rain', 'snow', 'freezing', 'freezing', 'mixed', 'mixed', 'snow', null, null, null]);
+});
+
+test('live stations: one per place, and the observer’s report wins', () => {
+  const f = (lon, props) => ({ geometry: { coordinates: [lon, 44.88, 145] }, properties: props });
+  const s = W.readStations({ features: [f(-63.51, { air_temp: 0, dwpt_temp: -1, dataset: 'awos', prsnt_wx_1: 300 }), f(-63.51, { air_temp: 0.2, dwpt_temp: 0, dataset: 'x-hwos-1', prsnt_wx_1: 79, 'icao_stn_id-value': 'CYHZ' }), f(-60, { dataset: 'x' }), f(-61, { air_temp: 3, dataset: 'x' })] });
+  eq(s.length, 2); eq([s[0].id, s[0].seen, s[0].t, s[0].z], ['CYHZ', 'snow', 0.2, 145]); eq([s[1].seen, s[1].dew], [null, 2]);
+});
+
+test('reading a model grid, and the values between its points', () => {
+  const b = new ArrayBuffer(8 + 2 + 8 * 12 + 4 + 24 + 48 + 16), v = new DataView(b), at = 8, extra = at + 2 + 96 + 4;
+  v.setUint16(0, 0x4949); v.setUint16(2, 42, true); v.setUint32(4, at, true); v.setUint16(at, 8, true);
+  const data = extra + 72, tags = [[256, 3, 1, 2], [257, 3, 1, 2], [258, 3, 1, 32], [259, 3, 1, 1], [273, 4, 1, data], [279, 4, 1, 16], [33550, 12, 3, extra], [33922, 12, 6, extra + 24]];
+  tags.forEach(([id, type, n, val], i) => { const o = at + 2 + i * 12; v.setUint16(o, id, true); v.setUint16(o + 2, type, true); v.setUint32(o + 4, n, true); if (type === 3) v.setUint16(o + 8, val, true); else v.setUint32(o + 8, val, true); });
+  [1, 0.5, 0].forEach((x, i) => v.setFloat64(extra + 8 * i, x, true)); [0, 0, 0, -64, 45, 0].forEach((x, i) => v.setFloat64(extra + 24 + 8 * i, x, true)); [1, 3, 5, 7].forEach((x, i) => v.setFloat32(data + 4 * i, x, true));
+  const g = W.readGrid(b); eq([g.w, g.h, g.lon, g.lat, g.dLon, g.dLat, ...g.data], [2, 2, -64, 45, 1, 0.5, 1, 3, 5, 7]);
+  near(W.sample(g, 44.75, -63.5), 1, 1e-6); near(W.sample(g, 44.5, -63), 4, 1e-6); near(W.sample(g, 50, -70), 1, 1e-6);
+});
+
+test('thermometers correct the model, and a broken one is ignored', () => {
+  const model = world1(3), spots = [[44.6, -63.5], [44.7, -63.6], [44.65, -63.4], [44.5, -63.6], [44.8, -63.5]];
+  const good = spots.map(([a, b], i) => station('s' + i, a, b, 1)), off = W.misses(model, [...good, station('broken', 44.66, -63.55, -9)]);
+  eq(off.length, 5); near(W.estimate(model, off, 44.65, -63.5).t, 1, 0.1); near(W.estimate(model, off, 40.5, -61.5).t, 3, 0.05);
+  // Without the one that's different, the estimate there goes back to what the others say.
+  const odd = W.misses(model, [...good.slice(1), station('warm', 44.6, -63.5, 2.5)]), warm = odd.find(s => s.id === 'warm');
+  yes(W.estimate(model, odd, 44.6, -63.5).t > W.estimate(model, odd, 44.6, -63.5, undefined, warm).t + 0.2, 'leaving a station out made no difference');
+  near(W.estimate(model, off, 44.65, -63.5, 100).t, W.estimate(model, off, 44.65, -63.5).t - 0.65, 0.01);
+});
+
+test('an observer seeing snow tips the balance nearby, not far away', () => {
+  const model = world1(1.1, -4), at = (seen, lat = 44.65) => W.estimate(model, W.misses(model, [station('A', 44.88, -63.51, 0.9, { seen })]), lat, -63.58).snow;
+  yes(at('snow') > at(null) + 0.1 && at('rain') < at(null) - 0.2, `snow ${at('snow').toFixed(2)}, nothing ${at(null).toFixed(2)}, rain ${at('rain').toFixed(2)}`);
+  near(at('snow', 41.5), at(null, 41.5), 0.01);
+});
+
+test('the whole-map survey agrees with the single-spot estimate', () => {
+  const model = world1(2, -4), off = W.misses(model, [station('A', 44.88, -63.51, 0.4, { seen: 'snow' }), station('B', 44.6, -63.5, 1.5)]), area = R.areaAround({ lat: 44.64, lon: -63.58 });
+  const q = W.survey(model, off, R.COLS, R.ROWS, R.MESH, { place: (i, j) => area.place(i * R.MESH, j * R.MESH), find: (a, b) => { const p = area.find(a, b); return { x: p.x / R.MESH, y: p.y / R.MESH }; } });
+  for (const [x, y] of [[750, 600], [800, 560], [400, 300]]) {
+    const p = area.place(x, y), e = W.estimate(model, off, p.lat, p.lon), h = R.spotIn(q, x, y);
+    near(h.t, e.t, 0.12); near(h.wet, e.wet, 0.12); near(h.rest, e.rest, 0.15);
+  }
+  const g = sky([0, 0, 40, rainy(2)], [-300, 200, 20, snowy(1)]), was = g[spot(0, 0)]; R.recast(g, q);
+  const h = R.spotIn(q, 750.5, 600.5); eq(R.kindOf(g[spot(0, 0)]), W.KINDS[W.verdict(W.ground(h.wet) + h.rest, h.t)]);
+  eq([R.kindOf(g[spot(0, 0)], true), g[spot(0, 0)] & 3, g[spot(0, -300)]], ['rain', was & 3, 0]);
+});
+
+test('between two hours, conditions change gradually', () => {
+  const q = (t, v) => ({ t, cols: 2, rows: 2, step: 10, wet: Float32Array.of(v, v, v, v), dry: Float32Array.of(v, v, v, v), rest: Float32Array.of(0, 0, 0, 0), height: new Float32Array(4) }), list = [q(T0, 0), q(T0 + 3600, 2)];
+  eq([T0 - 99, T0, T0 + 900, T0 + 3600, T0 + 9999].map(t => R.between(list, t).wet[0]), [0, 0, 0.5, 2, 2]); eq(R.between([], T0), null);
+});
+
+test('how high up rain turns to snow', () => {
+  // 1° at sea level under neutral air: a mix from about 150 m, snow from about 320 m.
+  const [lo, hi] = W.melt(1, 0, 0); near(lo, 150, 10); near(hi, 320, 10);
+  near(W.melt(1 - 100 * W.WET_COOLING, 0, 100)[1], hi, 10);        // the same air, measured from 100 m up
+  eq(W.melt(-5, 1, 0), [0, 0]); yes(W.melt(1, -6, 0)[1] > 3000, 'warm air above means no snow at any height');
+});
+
+test('scoring both radars against observers', () => {
+  eq(R.theirCall(sky([0, 0, 5, snowy(1)]), R.W / 2, R.H / 2), 'snow'); eq(R.theirCall(sky(), 700, 500), null);
+  eq(W.tally([{ seen: 'snow', ours: 'snow', theirs: 'rain' }, { seen: 'rain', ours: 'mixed', theirs: 'rain' }, { seen: 'rain', ours: 'rain', theirs: 'rain' }]), { n: 3, ours: 2, theirs: 2 });
+});
+
+// ---------- Moving the map ----------
+
+test('map: places and points convert both ways', () => {
+  const w = Y.toWorld(44.64, -63.58), p = Y.toPlace(w.x, w.y); near(p.lat, 44.64, 1e-9); near(p.lon, -63.58, 1e-9);
+  const v = { x: 0.3, y: 0.4, z: 7.5, w: 400, h: 300 }, a = Y.worldAt(v, 90, 210), b = Y.screenAt(v, a.x, a.y); near(b.x, 90, 1e-6); near(b.y, 210, 1e-6);
+});
+
+test('map: zooming keeps the spot under your finger where it is', () => {
+  const v = { x: 0.3, y: 0.4, z: 7, w: 400, h: 300 }, hold = Y.worldAt(v, 310, 40), z = Y.pinned(v, hold, 310, 40, 9.4), at = Y.worldAt(z, 310, 40);
+  near(at.x, hold.x, 1e-12); near(at.y, hold.y, 1e-12); eq(z.z, 9.4);
+});
+
+test('map: can’t be dragged out of the area, and small areas stay centred', () => {
+  const area = { x0: 0.3, x1: 0.32, y0: 0.35, y1: 0.36 }, v = Y.keepInside({ x: 0.9, y: 0.1, z: 9, w: 400, h: 300 }, area), s = Y.scaleOf(9);
+  near(v.x + 200 / s, 0.32, 1e-12); near(v.y - 150 / s, 0.35, 1e-12); near(Y.keepInside({ ...v, z: 3 }, area).x, 0.31, 1e-12);
+});
+
+test('map: background tiles cover the whole view', () => {
+  const v = { x: 0.32, y: 0.36, z: 8.3, w: 900, h: 500 }, t = Y.tilesIn(v, 8), xs = t.map(q => q[0]), ys = t.map(q => q[1]), a = Y.worldAt(v, 0, 0), b = Y.worldAt(v, 900, 500);
+  yes(Math.min(...xs) / 256 <= a.x && (Math.max(...xs) + 1) / 256 >= b.x && Math.min(...ys) / 256 <= a.y && (Math.max(...ys) + 1) / 256 >= b.y, 'gap at an edge');
+  eq(new Set(t.map(String)).size, t.length);
+});
+
+// ---------- The picture ----------
+
+const Q = window.Scene, hfx = { lat: 44.6427, lon: -63.5769 }, utc = (...a) => Date.UTC(...a) / 1000;
+
+test('sun: how high at midday, and when it rises and sets', () => {
+  near(Q.sun(utc(2026, 11, 21, 16, 13), hfx.lat, hfx.lon).alt, 21.9, 0.4); near(Q.sun(utc(2026, 5, 21, 16, 16), hfx.lat, hfx.lon).alt, 68.8, 0.4);
+  yes(Q.sun(utc(2026, 11, 24, 4), hfx.lat, hfx.lon).alt < -60, 'the sun should be far below at midnight');
+  const d = Q.sunTimes(utc(2026, 11, 23, 16), hfx.lat, hfx.lon, -4 * 3600); near(d.rise, utc(2026, 11, 23, 11, 49), 360); near(d.set, utc(2026, 11, 23, 20, 38), 360);
+  eq(Q.sunTimes(utc(2026, 11, 21, 12), 80, 0, 0), { rise: null, set: null });      // polar night
+});
+
+test('moon: full on 24 Dec 2026, new on 9 Dec, growing in between', () => {
+  yes(Q.moon(utc(2026, 11, 24, 1, 28), hfx.lat, hfx.lon).lit > 0.97, 'not full'); yes(Q.moon(utc(2026, 11, 9, 0, 52), hfx.lat, hfx.lon).lit < 0.03, 'not new');
+  const half = Q.moon(utc(2026, 11, 17, 5), hfx.lat, hfx.lon); near(half.lit, 0.5, 0.12); eq([half.waxing, Q.moon(utc(2026, 11, 30, 5), hfx.lat, hfx.lon).waxing], [true, false]);
+});
+
+test('white writing can be read on every sky and every sea', () => {
+  let worst = 99, where = '';
+  for (let alt = -30; alt <= 70; alt += 1) for (let cloud = 0; cloud <= 100; cloud += 5) {
+    const c = Q.tones(alt, cloud);
+    for (const part of ['top', 'mid', 'sea']) { const k = Q.contrast([255, 255, 255], c[part]); if (k < worst) { worst = k; where = `${part} with the sun at ${alt}° and ${cloud}% cloud`; } }
+  }
+  yes(worst >= 4.5, `only ${worst.toFixed(2)} to 1 on the ${where}`);
+  near(Q.contrast([255, 255, 255], [0, 0, 0]), 21, 0.01); eq(Q.css([1.4, 2.6, 3], 0.5), 'rgb(1 3 3 / 0.500)');
+});
+
+test('the sky goes dark at night and grey under cloud', () => {
+  const glow = c => c.reduce((a, b) => a + b, 0), day = Q.tones(30, 0), night = Q.tones(-20, 0), grey = Q.tones(30, 100);
+  yes(glow(night.top) < glow(day.top) / 2 && night.night === 1 && day.night === 0, 'night is not darker than day');
+  yes(day.mid[2] - day.mid[0] > 100 && grey.mid[2] - grey.mid[0] < 40 && grey.grey === 1 && day.grey === 0, 'an overcast sky should be grey, a clear one blue');
+});
+
+// Real gestures on a real map, off to the side of the page.
+const pause = ms => new Promise(r => setTimeout(r, ms));
+async function onMap(name, fn) {
+  const box = document.createElement('div'); box.style.cssText = 'position:fixed;left:0;top:0;width:360px;height:400px;opacity:0;pointer-events:none'; document.body.append(box);
+  const log = { taps: [], blocked: 0 }, m = window.Slippy.create(box, { onDraw() {}, onHover() {}, onTap: (x, y) => log.taps.push(x === null ? 'cancel' : [Math.round(x), Math.round(y)]), onBlocked: () => { log.blocked++; } });
+  m.start({ lat: 44.64, lon: -63.58 }, 7, { x0: 0, y0: 0, x1: 1, y1: 1 }, 5, 12);
+  const fire = (type, id, x, y, more) => box.dispatchEvent(new PointerEvent(type, { pointerId: id, pointerType: 'touch', clientX: x, clientY: y, bubbles: true, cancelable: true, ...more }));
+  const drag = async (from, to, steps = 8) => { fire('pointerdown', 1, ...from); for (let k = 1; k <= steps; k++) { fire('pointermove', 1, from[0] + (to[0] - from[0]) * k / steps, from[1] + (to[1] - from[1]) * k / steps); await pause(12); } };
+  const shift = a => { const s = Y.scaleOf(m.view.z); return [Math.round((a.x - m.view.x) * s), Math.round((a.y - m.view.y) * s)]; };
+  try {
+    await Promise.race([fn({ box, m, fire, drag, shift, log }), pause(6000).then(() => { throw new Error('took too long'); })]);
+    results.push({ name, ok: true });
+  } catch (e) { results.push({ name, ok: false, why: e.message }); }
+  box.remove();
+}
+const gestures = [
+  ['one finger drags the map by the distance it moved', async ({ m, drag, fire, shift }) => {
+    const a = { ...m.view }; await drag([200, 200], [120, 260]); await pause(120); fire('pointerup', 1, 120, 260); await pause(60);
+    const [x, y] = shift(a); near(x, -80, 13); near(y, 60, 13); eq(m.view.z, 7);      // the first few pixels decide it isn't a tap
+  }],
+  ['let go while moving and it slides on', async ({ m, drag, fire }) => {
+    await drag([100, 200], [220, 200]); const a = m.view.x; fire('pointerup', 1, 220, 200); await pause(700); yes(m.view.x < a, 'stopped dead');
+  }],
+  ['two fingers zoom, and it ends on a whole level', async ({ m, fire }) => {
+    fire('pointerdown', 1, 140, 200); fire('pointerdown', 2, 220, 200);
+    for (let k = 1; k <= 10; k++) { fire('pointermove', 1, 140 - k * 7, 200); fire('pointermove', 2, 220 + k * 7, 200); await pause(12); }
+    const mid = m.view.z; fire('pointerup', 1, 70, 200); fire('pointerup', 2, 290, 200); await pause(500); near(mid, 7 + Math.log2(220 / 80), 0.2); eq(m.view.z, 8);
+  }],
+  ['a tap reads a spot, a double tap zooms instead', async ({ m, fire, log }) => {
+    fire('pointerdown', 1, 100, 90); fire('pointerup', 1, 101, 90); eq(log.taps, [[100, 90]]); await pause(400);
+    for (let n = 0; n < 2; n++) { fire('pointerdown', 1, 200, 150); fire('pointerup', 1, 200, 150); await pause(60); }
+    await pause(400); eq(log.taps, [[100, 90], [200, 150], 'cancel']); eq(m.view.z, 8);
+  }],
+  ['a swipe that scrolls the page leaves the map alone', async ({ m, fire, log }) => {
+    const a = { ...m.view }; fire('pointerdown', 1, 150, 300); fire('pointermove', 1, 150, 296); fire('pointercancel', 1, 150, 290); await pause(50); eq([log.blocked, m.view.x === a.x, m.view.y === a.y], [1, true, true]);
+  }],
+  ['the wheel only zooms once the mouse has moved over the map', async ({ m, box, fire }) => {
+    const wheel = () => box.dispatchEvent(new WheelEvent('wheel', { deltaY: -100, clientX: 180, clientY: 200, bubbles: true, cancelable: true }));
+    yes(wheel(), 'took the wheel while the page was scrolling'); await pause(50); eq(m.view.z, 7);
+    fire('pointermove', 9, 181, 201, { pointerType: 'mouse', movementX: 4, movementY: 3 }); yes(!wheel(), 'ignored the wheel'); await pause(700); eq(m.view.z, 8);
+  }],
+  ['keys and buttons: move, zoom, stop at the limits, go home', async ({ m, box }) => {
+    const key = k => box.dispatchEvent(new KeyboardEvent('keydown', { key: k, bubbles: true, cancelable: true })), a = { ...m.view };
+    key('ArrowRight'); await pause(500); yes(m.view.x > a.x && m.away(), 'arrow did nothing'); key('+'); await pause(350); eq(m.view.z, 8);
+    for (let i = 0; i < 6; i++) { m.zoomBy(1); await pause(260); } eq([m.view.z, m.canZoom(1), m.canZoom(-1)], [12, false, true]);
+    m.goHome(); await pause(600); near(m.view.x, a.x, 1e-9); eq([m.view.z, m.away()], [7, false]);
+  }]
+];
+
+(async () => {
+for (const [name, fn] of gestures) await onMap('map: ' + name, fn);
+const bad = results.filter(r => !r.ok);
+document.getElementById('sum').textContent = bad.length ? `${bad.length} of ${results.length} tests failed` : `All ${results.length} tests passed`;
+for (const r of results) {
+  const li = document.createElement('li');
+  li.textContent = (r.ok ? 'Pass: ' : 'FAIL: ') + r.name + (r.ok ? '' : ' (' + r.why + ')');
+  if (!r.ok) li.className = 'bad';
+  document.getElementById('out').append(li);
+}
+window.testResults = results;
+})();
+</script>
+</html>
