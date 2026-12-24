@@ -530,10 +530,11 @@
   // Knowing what's falling now helps with rain or snow too, but for less long: tested on those same
   // airports it took the next hour from 88% right to 94% and three hours on from 85% to 90%.
   const KIND_FADE = 3 * HOUR;
-  // Further out it shouldn't sound as sure. At 3 days its odds matched what happened best at just
-  // over half strength (292 hours, measured with the recipe before the present one). 5 days is the
-  // same trend carried on, not measured.
-  const sureness = ahead => mixed(ahead, L => ({ 1: 1, 3: 0.55, 5: 0.4 }[L]));
+  // Further out it shouldn't sound as sure. Measured at Halifax airport over winters 2024-25 to
+  // 2026 with forecasts made 3 and 5 days ahead (about 1,300 hours of rain or snow each): its odds
+  // matched what happened best at about two-thirds strength at 3 days and about half at 5. The
+  // call itself was right 78% and 73% of the time close to freezing, against 89% a day ahead.
+  const sureness = ahead => mixed(ahead, L => ({ 1: 1, 3: 0.65, 5: 0.5 }[L]));
 
   // seen is what the live survey makes of your spot right now: { t, lean }, or null.
   function forecast(fc, skill, off, home, now, miss = null, seen = null) {
