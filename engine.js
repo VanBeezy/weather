@@ -170,16 +170,6 @@
 
   // ---------- Rain or snow, a day ahead ----------
 
-  // How often each model called it right a day ahead when it was within a couple of degrees of
-  // freezing and something fell: 340 hours at 8 Maritime airports, Nov-Dec 2026. ECMWF's old calls
-  // aren't kept, so it starts with little say. This counts as START hours of record, so what
-  // happens at your own station soon takes over.
-  const KIND_START = [0.6, 0.78, 0.83, 0.84, 0.64, 0.63, 0.49], START = 20;
-  // Turns a record into a say in the matter. No better than a coin toss gets none.
-  const kindSay = record => KIND_START.map((p, m) => {
-    const r = (record && record[m]) || { right: 0, n: 0 }, a = (r.right + START * p) / (r.n + START);
-    return Math.max(0, Math.log(a / (1 - a)));
-  });
 
   // The share of a model's rain that it expects as snow, or null if it expects nothing.
   // The service gives snow in cm at a fixed 0.7 cm for each mm of water.
@@ -187,19 +177,26 @@
 
   /*
    * Which way it leans, on the same scale as in precip.js: above 0 for snow, below for rain. Takes
-   * our own temperature (as a wet-bulb) and the share of the models' say that's on rain. When it's
-   * below freezing a vote for rain counts for more, because it means warm air higher up: that's how
-   * freezing rain happens.
+   * our own temperature (as a wet-bulb) and what three of the models expect: GFS, ICON and GEM,
+   * counted equally. When it's below freezing their vote for rain counts for more, because it means
+   * warm air higher up: that's how freezing rain happens.
    *
-   * Fitted to 1,874 day-ahead hours at 16 eastern airports, Nov-Dec 2026, and tested on airports
-   * left out of the fit. Close to freezing, on the hours when the best single model (GEM) expected
-   * something, GEM was right 84% of the time and this 89%. A plain majority of the models gets 78%.
+   * Settled on two winters and a bit (Nov 2024 to Dec 2026) of day-ahead forecasts at Halifax's two
+   * airports, one inland on high ground and one by the harbour: 1,006 hours of plain rain or snow
+   * within a few degrees of freezing. Each winter was called by a version fitted to the other
+   * winters only, and that was right 88.7% of the time. The recipe before it, which gave every
+   * model a say according to its recent record, was right 83.5%. Things that were tried and didn't
+   * help on winters held back: a say for the other models (they made it worse), each of the three
+   * weighted by its own record (the best one changes from winter to winter), wind direction, and
+   * how hard it was expected to fall.
    */
-  function kindLean(wet, shares, say) {
-    let s = 0, w = 0;
-    shares.forEach((c, m) => { if (c !== null && say[m] > 0) { s += say[m] * (1 - c); w += say[m]; } });
-    const rain = w ? s / w : 0.5, cold = Math.min(1, Math.max(0, (0.5 - wet) / 1.5));
-    return 1.49 - 2.02 * Math.max(0, wet) - 0.49 * Math.max(-6, Math.min(0, wet)) + 1.3 * (1 - 2 * rain) - 1.77 * cold * rain;
+  const VOTERS = ['gfs_seamless', 'icon_seamless', 'gem_seamless'].map(id => MODELS.findIndex(m => m.id === id));
+  const KIND = { base: 1.43, warm: -1.64, cold: -0.7, vote: 3.06, ice: -1.92 };
+  function kindLean(wet, shares) {
+    let s = 0, n = 0;
+    for (const m of VOTERS) if (isNum(shares[m])) { s += shares[m]; n++; }
+    const snow = n ? s / n : 0.5, cold = Math.min(1, Math.max(0, (0.5 - wet) / 1.5));
+    return KIND.base + KIND.warm * Math.max(0, wet) + KIND.cold * Math.max(-6, Math.min(0, wet)) + KIND.vote * (snow - 0.5) + KIND.ice * cold * (1 - snow);
   }
 
   // How far the air is from saturated, going by the models we trust most on temperature.
@@ -221,16 +218,16 @@
     prev.hourly.time.forEach((t, i) => { const o = temps.get(t); if (o) rows.push({ t, obs: o.temp, f: pick(T, i), i }); });
     const calls = [], ours = { right: 0, n: 0 };
     const upTo = cut => MODELS.map((_, m) => { const l = calls.filter(c => c.t < cut && c.ok[m] !== null); return { right: l.filter(c => c.ok[m]).length, n: l.length }; });
-    let day = null, model = null, say = null;
+    let day = null, model = null;
     for (const r of rows) {
       const d = Math.floor((r.t + off) / DAY), cut = d * DAY - off - DAY, kind = fell.get(r.t);
-      if (d !== day) { day = d; say = kindSay(upTo(cut)); model = rows.length && cut - rows[0].t >= MIN_TRAIN ? trainTemp(rows.filter(x => x.t < cut), cut, off) : null; }
+      if (d !== day) { day = d; model = rows.length && cut - rows[0].t >= MIN_TRAIN ? trainTemp(rows.filter(x => x.t < cut), cut, off) : null; }
       if (!kind || r.obs < -2 || r.obs > 3) continue;
       const mm = pick(R, r.i), cm = pick(S, r.i), shares = mm.map((v, m) => snowShare(v, cm[m])), snow = kind === 'snow';
       let mine = null;
       if (model && shares.some(isNum)) {
         const t = predictTemp(model, r.f, r.t, off);
-        mine = kindLean(P.wetBulb(t, t - dryness(model, r.f, pick(D, r.i))), shares, say) > 0 === snow;
+        mine = kindLean(P.wetBulb(t, t - dryness(model, r.f, pick(D, r.i))), shares) > 0 === snow;
         ours.n++; if (mine) ours.right++;
       }
       calls.push({ t: r.t, mine, ok: shares.map(c => (c === null ? null : c > 0.5 === snow)) });
@@ -431,7 +428,6 @@
         record: hist ? backtest(hist, lead, off) : null
       };
     }
-    skill.kindSay = kindSay(hist && hist.kinds && hist.kinds.models);
     return skill;
   }
 
@@ -497,7 +493,8 @@
   // airports it took the next hour from 88% right to 94% and three hours on from 85% to 90%.
   const KIND_FADE = 3 * HOUR;
   // Further out it shouldn't sound as sure. At 3 days its odds matched what happened best at just
-  // over half strength (292 hours). 5 days is the same trend carried on, not measured.
+  // over half strength (292 hours, measured with the recipe before the present one). 5 days is the
+  // same trend carried on, not measured.
   const sureness = ahead => mixed(ahead, L => ({ 1: 1, 3: 0.55, 5: 0.4 }[L]));
 
   // seen is what the live survey makes of your spot right now: { t, lean }, or null.
@@ -521,7 +518,7 @@
       const temp = base + home - nudge;
       const mm = pick(R, i), cm = pick(S, i), dry = mixed(ahead, L => dryness(skill[L].temp, f, pick(D, i)));
       hours.push({
-        t, base, temp, mm, lean: kindLean(P.wetBulb(temp, temp - dry), mm.map((v, m) => snowShare(v, cm[m])), skill.kindSay) * sureness(ahead),
+        t, base, temp, mm, lean: kindLean(P.wetBulb(temp, temp - dry), mm.map((v, m) => snowShare(v, cm[m]))) * sureness(ahead),
         lo: likely === null ? Math.min(temp, ...said) : temp - likely,
         hi: likely === null ? Math.max(temp, ...said) : temp + likely,
         models: f, cloud: mean(pick(K, i)), dew: temp - dry, ...breeze(pick(W, i), pick(G, i), pick(B, i))
@@ -609,7 +606,7 @@
   root.Engine = {
     HOUR, DAY, BLOCK, LEADS, WET_MM, RAIN_LINE, MODELS, isNum,
     precipKind, plainKind, parseObs, hourlyTemps, blockOf, wetBlocks, pickStations, blockTotals, buildHistory,
-    kindSay, snowShare, kindLean, judgeKinds,
+    snowShare, kindLean, judgeKinds,
     trainTemp, predictTemp, trainRain, predictRain, backtest, reportBlocks, learn, homeOffset,
     leadMix, missAt, expectedAt, forecast, breeze, feels, readWarnings, km, nearest
   };

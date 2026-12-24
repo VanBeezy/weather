@@ -621,7 +621,7 @@
     $('ranking').replaceChildren(...rows.map(x => el('li', x.us ? { class: 'us' } : {},
       el('div', { class: 'who' }, el('span', {}, x.name), el('span', {}, x.value)),
       el('div', { class: 'meter' }, el('i', { style: `width:${(x.bar * 100).toFixed(1)}%` })), el('small', {}, x.more))));
-    $('recordFoot').textContent = `Rain and snow are counted in 3-hour blocks. This app’s row is a fair replay: for each day it could only learn from readings taken before that forecast was made, and it counts as calling rain at a ${Math.round(RAIN_LINE * 100)}% chance or more. Environment Canada’s and The Weather Network’s own forecasts aren’t listed because their old ones aren’t published to check against. GEM is the Canadian computer model behind Environment Canada’s.`;
+    $('recordFoot').textContent = `Rain and snow are counted in 3-hour blocks. This app’s row is a fair replay: for each day it could only learn from readings taken before that forecast was made, and it counts as calling rain at a ${Math.round(RAIN_LINE * 100)}% chance or more. To tell rain from snow it goes by its own temperature and by three of the forecasts, GFS, ICON and GEM. That recipe was settled on two winters at Halifax’s two airports, where it was right 89% of the time close to freezing on winters it hadn’t been tuned on. Environment Canada’s and The Weather Network’s own forecasts aren’t listed because their old ones aren’t published to check against. GEM is the Canadian computer model behind Environment Canada’s.`;
   }
 
   // ---------- Your reports ----------

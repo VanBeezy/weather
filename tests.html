@@ -191,9 +191,17 @@ test('less sure about snow the further out it is', () => {
   const f = E.forecast(steady(-3, 1), plain, 0, 0, T0 - 5 * E.DAY).blocks[3], g = E.forecast(steady(-3, 1), plain, 0, 0, T0).blocks[3]; yes(f.snowy < g.snowy && f.kind === 'snow', `${f.snowy} against ${g.snowy}`);
 });
 
-test('models earn their say on rain or snow, and lose it', () => {
-  const start = E.kindSay(null), good = Array.from({ length: N }, () => ({ right: 0, n: 0 })); good[6] = { right: 95, n: 100 }; good[3] = { right: 30, n: 100 };
-  yes(start[3] > start[4] && start[6] === 0, 'starting ratings'); const now = E.kindSay(good); yes(now[6] > 1.5 && now[3] === 0 && now[2] === start[2], JSON.stringify(now));
+test('rain or snow a day ahead: our temperature, and the three models that have earned a say', () => {
+  const s = (gfs, icon, gem, rest = null) => [rest, gfs, icon, gem, rest, rest, rest], none = s(null, null, null);
+  yes(E.kindLean(-3, s(1, 1, 1)) > 1 && E.kindLean(4, s(0, 0, 0)) < -1, 'the easy cases');
+  yes(E.kindLean(0.8, s(1, 1, 1)) > 0 && E.kindLean(0.8, s(0, 0, 0)) < 0, 'just above freezing, the three settle it');
+  // The other four get no say, whatever they think.
+  eq(E.kindLean(0.8, s(null, null, null, 1)), E.kindLean(0.8, none)); eq(E.kindLean(0.8, s(1, 0, 1, 0)), E.kindLean(0.8, s(1, 0, 1, 1)));
+  // One of the three alone counts like all three agreeing, and a split is no call at all.
+  eq(E.kindLean(0.5, s(1, null, null)), E.kindLean(0.5, s(1, 1, 1))); near(E.kindLean(-1, s(1, 0, null)), E.kindLean(-1, none), 1e-9);
+  // Below freezing with all three expecting rain means warm air higher up: freezing rain, not snow.
+  yes(E.kindLean(-1.5, s(0, 0, 0)) < 0 && E.kindLean(-1.5, none) > 0, 'cold at the ground but rain expected');
+  yes(E.kindLean(0.2, none) > E.kindLean(1.2, none) && E.kindLean(-2, none) > E.kindLean(-0.5, none), 'colder should always lean further to snow');
   eq([E.snowShare(1, 0.7), E.snowShare(2, 0.7), E.snowShare(0, 0), E.snowShare(1, null)], [1, 0.5, null, null]);
 });
 
@@ -201,14 +209,16 @@ test('airport codes: plain rain and plain snow only', () => {
   eq(['-SN', 'SHSN BLSN', '-RA BR', 'FZRA', '-RASN', 'PLSN', 'BLSN', 'BR', ''].map(E.plainKind), ['snow', 'snow', 'rain', 'rain', null, null, null, null, null]);
 });
 
-test('scoring rain or snow: ours follows the model that’s been right', () => {
-  // 40 days just above freezing. GEM always calls it right, the others toss a coin.
+test('scoring rain or snow a day ahead, beside each model on the same hours', () => {
+  // 40 days just above freezing. GFS, ICON and GEM each call it right 9 times in 10, the others always call it wrong.
   const r = rng(4), hours = 40 * 24, time = Array.from({ length: hours }, (_, i) => T0 + i * 3600), truth = Array.from({ length: 40 * 4 }, () => r() < 0.5), was = i => truth[Math.floor(i / 6)], hourly = { time };
-  E.MODELS.forEach((m, k) => Object.assign(hourly, { [`temperature_2m_previous_day1_${m.id}`]: time.map(() => 1), [`dew_point_2m_previous_day1_${m.id}`]: time.map(() => 0.5), [`precipitation_previous_day1_${m.id}`]: time.map(() => 1), [`snowfall_previous_day1_${m.id}`]: time.map((_, i) => ((k === 3 ? was(i) : r() < 0.5) ? 0.7 : 0)) }));
+  E.MODELS.forEach((m, k) => Object.assign(hourly, { [`temperature_2m_previous_day1_${m.id}`]: time.map(() => 1), [`dew_point_2m_previous_day1_${m.id}`]: time.map(() => 0.5), [`precipitation_previous_day1_${m.id}`]: time.map(() => 1), [`snowfall_previous_day1_${m.id}`]: time.map((_, i) => ((k >= 1 && k <= 3 ? (r() < 0.9 ? was(i) : !was(i)) : !was(i)) ? 0.7 : 0)) }));
   const obs = time.map((t, i) => ({ id: 'A', t, temp: 1, kind: was(i) ? 'snow' : 'rain', plain: was(i) ? 'snow' : 'rain', coded: true })), j = E.judgeKinds({ hourly }, obs, 0);
-  eq(j.models[3].right, j.models[3].n); near(j.models[0].right / j.models[0].n, 0.5, 0.06); yes(j.ours.n > 500 && j.ours.right / j.ours.n > 0.85, `${j.ours.right} of ${j.ours.n}`);
+  eq(j.models[5].right, 0); near(j.models[3].right / j.models[3].n, 0.9, 0.04);
+  // Three that are each right 9 times in 10 are right together more often than any one of them.
+  yes(j.ours.n > 500 && j.ours.right / j.ours.n > 0.94, `${j.ours.right} of ${j.ours.n}`);
   // Side by side on the hours both made a call: all of ours, since every model expects something every hour here.
-  eq([j.vs[3].n, j.vs[3].theirs, j.vs[3].ours], [j.ours.n, j.ours.n, j.ours.right]); yes(j.vs[0].theirs < j.vs[0].ours, 'ours should beat a coin toss on the same hours');
+  eq([j.vs[3].n, j.vs[3].ours, j.vs[5].theirs], [j.ours.n, j.ours.right, 0]); yes(j.vs[3].theirs < j.vs[3].ours, 'ours should beat GEM alone on the same hours');
 });
 
 test('wind: averaged the right way round north, and gusts never below the wind', () => {
