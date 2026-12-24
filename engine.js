@@ -138,6 +138,9 @@
     return blocks;
   }
 
+  // An hour counts as wet when at least half the models with a forecast expect something measurable to fall in it.
+  const wetHour = mm => { let n = 0, k = 0; for (const v of mm) if (isNum(v)) { n++; if (v >= 0.1) k++; } return n > 0 && k >= n / 2; };
+
   // Rain can be judged at a different station, using the forecasts made for that spot.
   function buildHistory(prev, obs, off, rainPrev = prev, rainObs = obs) {
     const temps = hourlyTemps(obs);
@@ -147,12 +150,17 @@
     const out = {};
     for (const lead of LEADS) {
       const col = (from, v) => MODELS.map(m => from.hourly[`${v}_previous_day${lead}_${m.id}`] || null);
-      const T = col(prev, 'temperature_2m'), temp = [], rain = [];
+      const T = col(prev, 'temperature_2m'), R = col(rainPrev, 'precipitation'), temp = [], rain = [];
+      // Each hour also notes whether rain or snow was expected, as long as both sets of forecasts cover the same hours.
+      const lined = rainPrev.hourly.time.length === prev.hourly.time.length && rainPrev.hourly.time[0] === prev.hourly.time[0];
       prev.hourly.time.forEach((t, i) => {
         const o = temps.get(t);
         if (!o) return;
         const f = T.map(s => (s && isNum(s[i]) ? s[i] : null));
-        if (f.some(isNum)) temp.push({ t, obs: o.temp, f });
+        if (!f.some(isNum)) return;
+        const row = { t, obs: o.temp, f };
+        if (lined && wetHour(R.map(s => (s && isNum(s[i]) ? s[i] : null)))) row.wet = 1;
+        temp.push(row);
       });
       if (canJudgeRain) {
         for (const [k, b] of blockTotals(rainPrev.hourly.time, col(rainPrev, 'precipitation'), off)) {
@@ -191,7 +199,7 @@
    * how hard it was expected to fall.
    */
   const VOTERS = ['gfs_seamless', 'icon_seamless', 'gem_seamless'].map(id => MODELS.findIndex(m => m.id === id));
-  const KIND = { base: 1.43, warm: -1.64, cold: -0.7, vote: 3.06, ice: -1.92 };
+  const KIND = { base: 1.38, warm: -1.68, cold: -0.66, vote: 3.12, ice: -1.85 };
   function kindLean(wet, shares) {
     let s = 0, n = 0;
     for (const m of VOTERS) if (isNum(shares[m])) { s += shares[m]; n++; }
@@ -215,7 +223,7 @@
     const col = v => MODELS.map(m => prev.hourly[`${v}_previous_day1_${m.id}`] || []), T = col('temperature_2m'), D = col('dew_point_2m'), R = col('precipitation'), S = col('snowfall');
     const temps = hourlyTemps(obs), fell = new Map(), rows = [], pick = (a, i) => a.map(s => (isNum(s[i]) ? s[i] : null));
     for (const o of obs) if (o.plain && Math.abs(o.t - Math.round(o.t / HOUR) * HOUR) <= 1800) fell.set(Math.round(o.t / HOUR) * HOUR, o.plain);
-    prev.hourly.time.forEach((t, i) => { const o = temps.get(t); if (o) rows.push({ t, obs: o.temp, f: pick(T, i), i }); });
+    prev.hourly.time.forEach((t, i) => { const o = temps.get(t); if (o) rows.push({ t, obs: o.temp, f: pick(T, i), i, wet: wetHour(pick(R, i)) }); });
     const calls = [], ours = { right: 0, n: 0 };
     const upTo = cut => MODELS.map((_, m) => { const l = calls.filter(c => c.t < cut && c.ok[m] !== null); return { right: l.filter(c => c.ok[m]).length, n: l.length }; });
     let day = null, model = null;
@@ -226,7 +234,7 @@
       const mm = pick(R, r.i), cm = pick(S, r.i), shares = mm.map((v, m) => snowShare(v, cm[m])), snow = kind === 'snow';
       let mine = null;
       if (model && shares.some(isNum)) {
-        const t = predictTemp(model, r.f, r.t, off);
+        const t = predictTemp(model, r.f, r.t, off, r.wet);
         mine = kindLean(P.wetBulb(t, t - dryness(model, r.f, pick(D, r.i))), shares) > 0 === snow;
         ours.n++; if (mine) ours.right++;
       }
@@ -269,8 +277,33 @@
       });
     }
     const weight = miss.map(x => (x.w > 0 ? 1 / (Math.pow(x.e / x.w, 2) + 0.15) : 0));
-    return normal({ bias, weight });
+    const model = normal({ bias, weight, wet: [0, 0] });
+    /*
+     * With every model corrected, the blend can still run off while rain or snow is falling, and by
+     * a different amount close to freezing than in milder rain. So it learns its own miss in each,
+     * with the same caution as above. Replayed a day ahead at four Maritime stations over winters
+     * 2024-25 to 2026 (4,600 wet hours), ours ran 0.29 degrees too warm when wet, and 0.5 at the
+     * harbour station Halifax's forecast is tuned on. Learning that at each place cut the average
+     * miss in wet hours from 0.75 to 0.72 degrees, and close to freezing from 0.68 to 0.63. At the
+     * harbour station it went from 0.79 to 0.71. Dry hours were left as they were. One flat amount
+     * for everywhere did no better and made Sydney worse: the lean differs from place to place.
+     * It takes the edge off the average. It doesn't rescue a single storm where every model is
+     * a degree too warm, as on 20 Dec 2026.
+     */
+    const lean = [{ w: 0, e: 0 }, { w: 0, e: 0 }];
+    for (const r of rows) {
+      if (!r.wet) continue;
+      const p = predictTemp(model, r.f, r.t, off);
+      if (p === null) continue;
+      const w = age(ref, r.t), u = nearFreezing(p);
+      lean[0].w += w * u; lean[0].e += w * u * (p - r.obs);
+      lean[1].w += w * (1 - u); lean[1].e += w * (1 - u) * (p - r.obs);
+    }
+    model.wet = lean.map(a => a.e / (a.w + 24));
+    return model;
   }
+  // 1 between -2.5 and 3.5 degrees, fading to nothing by -3.5 and 4.5.
+  const nearFreezing = p => Math.min(1, Math.max(0, Math.min(p + 3.5, 4.5 - p)));
 
   function normal(model) {
     const sum = model.weight.reduce((a, b) => a + b, 0);
@@ -278,14 +311,19 @@
     return model;
   }
 
-  function predictTemp(model, f, t, off) {
+  // wet says rain or snow is expected that hour, which brings in what was learned about wet hours.
+  function predictTemp(model, f, t, off, wet = false) {
     const q = quarter(t, off);
     let s = 0, w = 0;
     f.forEach((v, m) => {
       if (!isNum(v)) return;
       s += model.weight[m] * (v - model.bias[m][q]); w += model.weight[m];
     });
-    return w > 0 ? s / w : null;
+    if (w <= 0) return null;
+    const p = s / w;
+    if (!wet || !model.wet) return p;
+    const u = nearFreezing(p);
+    return p - u * model.wet[0] - (1 - u) * model.wet[1];
   }
 
   // 0 for dry, close to 1 once a model has a solid amount of rain.
@@ -364,7 +402,7 @@
       if (tNow.length) {
         const model = trainTemp(temp.filter(before), cut, off);
         for (const r of tNow) {
-          const all = [...r.f, predictTemp(model, r.f, r.t, off)];
+          const all = [...r.f, predictTemp(model, r.f, r.t, off, r.wet)];
           all.forEach((f, m) => {
             if (f === null) return;
             const e = f - r.obs;
@@ -508,15 +546,15 @@
 
     const hours = [];
     time.forEach((t, i) => {
-      const f = pick(T, i), ahead = t - now;
-      const base = mixed(ahead, L => predictTemp(skill[L].temp, f, t, off));
+      const f = pick(T, i), ahead = t - now, mm = pick(R, i);
+      const base = mixed(ahead, L => predictTemp(skill[L].temp, f, t, off, wetHour(mm)));
       if (base === null) return;
       const likely = mixed(ahead, L => skill[L].record && skill[L].record.likely);
       const said = f.filter(isNum);
       // With no record to go on, the spread between models is the honest range.
       const nudge = miss ? miss.value * Math.exp(-Math.abs(t - miss.t) / FADE) : 0;
       const temp = base + home - nudge;
-      const mm = pick(R, i), cm = pick(S, i), dry = mixed(ahead, L => dryness(skill[L].temp, f, pick(D, i)));
+      const cm = pick(S, i), dry = mixed(ahead, L => dryness(skill[L].temp, f, pick(D, i)));
       hours.push({
         t, base, temp, mm, lean: kindLean(P.wetBulb(temp, temp - dry), mm.map((v, m) => snowShare(v, cm[m]))) * sureness(ahead),
         lo: likely === null ? Math.min(temp, ...said) : temp - likely,
@@ -606,7 +644,7 @@
   root.Engine = {
     HOUR, DAY, BLOCK, LEADS, WET_MM, RAIN_LINE, MODELS, isNum,
     precipKind, plainKind, parseObs, hourlyTemps, blockOf, wetBlocks, pickStations, blockTotals, buildHistory,
-    snowShare, kindLean, judgeKinds,
+    wetHour, snowShare, kindLean, judgeKinds,
     trainTemp, predictTemp, trainRain, predictRain, backtest, reportBlocks, learn, homeOffset,
     leadMix, missAt, expectedAt, forecast, breeze, feels, readWarnings, km, nearest
   };

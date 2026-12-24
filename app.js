@@ -147,7 +147,7 @@
   // used at once and refreshed behind the scenes. That also covers the archive being down.
   function keptHistory(place) {
     const kept = store.get('history', null);
-    return kept && kept.v === 3 && kept.key === placeKey(place) && nowSec() - kept.at < HISTORY_USABLE ? kept : null;
+    return kept && kept.v === 4 && kept.key === placeKey(place) && nowSec() - kept.at < HISTORY_USABLE ? kept : null;
   }
 
   // 60 days of old forecasts lined up with what the stations around you measured.
@@ -172,7 +172,7 @@
       try { rows.kinds = E.judgeKinds(await getPast(rainStation, ['temperature_2m', 'dew_point_2m', 'precipitation', 'snowfall'], [1]), from(rainStation), off); }
       catch (e) { console.error(e); }               // it can do without: the models start with a rating of their own
     }
-    const fresh = { v: 3, key: placeKey(place), at: nowSec(), near, station, rainStation, rows, tail: obs.filter(o => nowSec() - o.t < 4 * HOUR) };
+    const fresh = { v: 4, key: placeKey(place), at: nowSec(), near, station, rainStation, rows, tail: obs.filter(o => nowSec() - o.t < 4 * HOUR) };
     store.set('history', fresh);
     return fresh;
   }
